@@ -1,11 +1,17 @@
-"""Run a single model process per the process contract.
+"""Run a single model run, per the process contract or through an in-process adapter.
 
 :func:`run_one` is the engine's boundary with a model. It uses the run's directory
-(``runspec.output_dir``) as the working directory: it writes ``runspec.json`` there, spawns
-the model, streams progress from stdout, enforces the manifest timeout, and reads back
-``result.json``. If the model does not leave a valid result (crash, timeout, or a
-non-conforming model), a failure :class:`RunResult` is synthesised so callers always get a
-terminal outcome.
+(``runspec.output_dir``) as the working directory and writes ``runspec.json`` there. Then:
+
+* a model with an ``[invocation]`` is spawned as a process that reads the run spec, reports
+  progress on stdout and writes ``result.json`` itself;
+* a model with an ``[adapter]`` has its Python adapter called in this process: the adapter
+  prepares the run, the engine starts the model's binary and logs its output, and the adapter
+  turns the outcome into the result, which the engine writes to ``result.json``.
+
+Either way the manifest timeout and cancellation are enforced, and if no valid result comes back
+(a crash, a timeout, a non-conforming model or adapter), a failure :class:`RunResult` is
+synthesised, so callers always get a terminal outcome.
 """
 
 from __future__ import annotations
@@ -19,10 +25,14 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
+from collections import deque
 from collections.abc import Callable, Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from slab_sweep.contracts.adapter import AdapterError, Launch
 from slab_sweep.contracts.manifest import ModelManifest
 from slab_sweep.contracts.process import (
     CANCEL_ENV,
@@ -36,6 +46,7 @@ from slab_sweep.contracts.process import (
 from slab_sweep.contracts.result import RunResult
 from slab_sweep.contracts.runspec import RunSpec
 from slab_sweep.provenance import engine_provenance
+from slab_sweep.run.adapter_loader import LoadedAdapter, load_adapter
 
 #: Called with each progress event parsed from the model's stdout.
 ProgressCallback = Callable[[ProgressEvent], None]
@@ -84,8 +95,8 @@ def _spawn_kwargs() -> dict[str, Any]:
 def _terminate_tree(proc: subprocess.Popen[str]) -> None:
     """Kill ``proc`` and every descendant it spawned.
 
-    Models are often launched through a thin launcher (here ``python -m slab_pro_interface run``)
-    that itself spawns the real binary. Killing only the direct child would orphan that
+    Models may be launched through a thin launcher (e.g. a Python script) that itself spawns the
+    real binary. Killing only the direct child would orphan that
     grandchild, which keeps running to completion -- producing outputs and holding the stdout
     pipe open. Killing the whole tree stops the actual computation.
     """
@@ -123,7 +134,9 @@ def run_one(
     """Execute one run and return its result.
 
     The run's directory is ``runspec.output_dir``; it is created if needed. ``env``, if given,
-    replaces the child environment (default: inherit the parent's).
+    replaces the child environment (default: inherit the parent's). For a model with an
+    ``[adapter]`` it is the environment handed to the adapter's ``prepare``, which returns the
+    binary's; ``substitutions`` and ``[invocation]`` placeholders then do not apply.
 
     Invocation placeholders resolved by default: ``{runspec}``, ``{rundir}``, ``{outdir}``,
     ``{python}`` (the interpreter running the engine), and the manifest placeholders
@@ -157,6 +170,23 @@ def run_one(
     runspec_path = run_dir / RUNSPEC_FILENAME
     runspec.write(runspec_path)
 
+    child_env = dict(env) if env is not None else dict(os.environ)
+    for var, value in manifest.runtime_defaults().items():
+        if not child_env.get(var):
+            child_env[var] = value
+
+    if manifest.adapter is not None:
+        return _run_with_adapter(
+            manifest,
+            runspec,
+            runspec_path,
+            env=child_env,
+            on_progress=on_progress,
+            cancel_check=cancel_check,
+            tool_versions=tool_versions,
+        )
+    assert manifest.invocation is not None  # a manifest has exactly one of the two
+
     resolved = {
         **manifest.placeholder_values(),
         "runspec": str(runspec_path),
@@ -172,10 +202,6 @@ def run_one(
     # make sure no stale one is left over from a previous run of this directory.
     cancel_file = run_dir / CANCEL_FILENAME
     cancel_file.unlink(missing_ok=True)
-    child_env = dict(env) if env is not None else dict(os.environ)
-    for var, value in manifest.runtime_defaults().items():
-        if not child_env.get(var):
-            child_env[var] = value
     extra_path = manifest.resolved_pythonpath()
     if extra_path:
         inherited = child_env.get("PYTHONPATH", "")
@@ -185,11 +211,11 @@ def run_one(
     child_env[CANCEL_ENV] = str(cancel_file)
 
     started = time.monotonic()
-    log_lines, timed_out, cancelled, exit_code = _spawn_and_stream(
+    log_lines, timed_out, cancelled, exit_code = _spawn_and_collect(
         argv,
         cwd=run_dir,
         env=child_env,
-        timeout_s=manifest.invocation.timeout_s,
+        timeout_s=manifest.timeout_s,
         on_progress=on_progress,
         cancel_check=cancel_check,
         cancel_file=cancel_file,
@@ -212,7 +238,7 @@ def run_one(
     if timed_out:
         return RunResult.failure(
             runspec.run_id,
-            error=f"timed out after {manifest.invocation.timeout_s}s",
+            error=f"timed out after {manifest.timeout_s}s",
             message=log_tail,
             duration_s=duration,
         )
@@ -236,11 +262,183 @@ def run_one(
         )
 
 
+def _run_with_adapter(
+    manifest: ModelManifest,
+    runspec: RunSpec,
+    runspec_path: Path,
+    *,
+    env: dict[str, str],
+    on_progress: ProgressCallback | None,
+    cancel_check: Callable[[], bool] | None,
+    tool_versions: Mapping[str, Mapping[str, Any]] | None,
+) -> RunResult:
+    """Run a model with an ``[adapter]``: prepare, start the binary, finish (see the module doc).
+
+    Whatever happens -- the adapter fails to load, rejects the run, raises, or returns something
+    invalid; the binary cannot start, crashes, times out or is cancelled -- the run folder gets a
+    ``result.json`` and a ``provenance.json``, and a :class:`RunResult` is returned. Nothing the
+    adapter does raises out of here.
+    """
+    started = time.monotonic()
+    run_dir = Path(runspec.output_dir)
+    run_id = runspec.run_id
+    timeout_s = manifest.timeout_s
+
+    def done(data: dict[str, Any]) -> RunResult:
+        data["duration_s"] = time.monotonic() - started
+        with contextlib.suppress(OSError):
+            (run_dir / RESULT_FILENAME).write_text(json.dumps(data, indent=2), encoding="utf-8")
+        provenance = data.get("provenance")
+        _write_provenance(
+            run_dir,
+            tool_versions,
+            manifest,
+            runspec_path,
+            model=provenance if isinstance(provenance, Mapping) else None,
+        )
+        return RunResult.from_dict(data)
+
+    def failed(error: str, message: str = "") -> RunResult:
+        return done(RunResult.failure(run_id, error=error, message=message).to_dict())
+
+    # The run spec exactly as written to runspec.json (with the inputs' digests).
+    try:
+        spec = json.loads(runspec_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return failed(f"cannot read back {RUNSPEC_FILENAME}: {exc}")
+
+    try:
+        adapter = load_adapter(manifest)
+    except AdapterError as exc:
+        return failed(str(exc))
+
+    try:
+        launch = Launch.from_mapping(adapter.prepare(spec, str(run_dir), dict(env)))
+    except ValueError as exc:  # a problem with the run the user can fix (the adapter's message)
+        return failed(str(exc))
+    except Exception as exc:
+        return failed(_adapter_fault(manifest, "preparing the run", exc), traceback.format_exc())
+
+    log_path = run_dir / launch.log
+    tail: deque[str] = deque(maxlen=_LOG_TAIL)
+    try:
+        timed_out, cancelled, exit_code = _stream_logged(
+            launch,
+            run_dir=run_dir,
+            log_path=log_path,
+            model=manifest.name,
+            adapter=adapter,
+            tail=tail,
+            timeout_s=timeout_s,
+            on_progress=on_progress,
+            cancel_check=cancel_check,
+        )
+    except OSError as exc:  # the binary could not be started, or its log not written
+        return failed(f"cannot run {launch.argv[0]}: {exc}")
+
+    stopped = (
+        "cancelled by user" if cancelled else f"timed out after {timeout_s}s" if timed_out else None
+    )
+    try:
+        data = adapter.finish(spec, str(run_dir), exit_code, str(log_path), stopped)
+        if not isinstance(data, Mapping):
+            raise AdapterError(f"finish must return a mapping, not {type(data).__name__}")
+        data = dict(data)
+        RunResult.from_dict(data)  # validate before writing it
+    except Exception as exc:
+        data = RunResult.failure(
+            run_id,
+            error=_adapter_fault(manifest, "collecting the results", exc),
+            message="\n".join([*tail, "", traceback.format_exc()]),
+        ).to_dict()
+    if stopped is not None:
+        # The engine stopped the binary: that is the outcome, whatever the adapter made of it.
+        data.update(status="failed", error=stopped)
+    result = done(data)
+    if result.ok and on_progress is not None:
+        on_progress(ProgressEvent(1.0, "done"))
+    return result
+
+
+def _adapter_fault(manifest: ModelManifest, stage: str, exc: BaseException) -> str:
+    """The error message for an adapter that raised unexpectedly (a bug, not a user error)."""
+    return (
+        f"the adapter of model {manifest.name!r} {manifest.version} failed while {stage}: "
+        f"{type(exc).__name__}: {exc}"
+    )
+
+
+def _stream_logged(
+    launch: Launch,
+    *,
+    run_dir: Path,
+    log_path: Path,
+    model: str,
+    adapter: LoadedAdapter,
+    tail: deque[str],
+    timeout_s: float | None,
+    on_progress: ProgressCallback | None,
+    cancel_check: Callable[[], bool] | None,
+) -> tuple[bool, bool, int]:
+    """Start the binary of an ``[adapter]`` model and write its output to ``log_path``.
+
+    Every line is stamped with the local date and time and flushed at once, so a run that is
+    stopped or crashes still leaves its log; the log opens and closes with a start and end
+    marker and notes a stop. Each line also goes to the adapter's ``progress`` (an error there
+    only loses that progress report) and into ``tail``, for a failure message.
+    """
+    with open(log_path, "w", encoding="utf-8") as log:
+
+        def write(text: str) -> None:
+            log.write(f"{_timestamp()} {text}\n")
+            log.flush()
+
+        def on_line(line: str) -> None:
+            write(line)
+            tail.append(line)
+            if on_progress is None:
+                return
+            try:
+                value = adapter.progress(line)
+            except Exception:
+                return
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                on_progress(ProgressEvent(max(0.0, min(1.0, float(value))), line))
+
+        write(f"=== {model} run started: {' '.join(launch.argv)} ===")
+        if on_progress is not None:
+            on_progress(ProgressEvent(0.0, f"starting {model}"))
+        try:
+            timed_out, cancelled, exit_code = _stream_process(
+                launch.argv,
+                cwd=run_dir,
+                env=launch.env,
+                timeout_s=timeout_s,
+                on_line=on_line,
+                cancel_check=cancel_check,
+            )
+        except OSError as exc:
+            write(f"*** Could not start {launch.argv[0]}: {exc} ***")
+            raise
+        if cancelled:
+            write("*** Run stopped by the user (Stop button). ***")
+        elif timed_out:
+            write(f"*** Run stopped: it exceeded the time limit of {timeout_s} s. ***")
+        write(f"=== {model} run finished (exit code {exit_code}) ===")
+    return timed_out, cancelled, exit_code
+
+
+def _timestamp() -> str:
+    """A bracketed local date-time stamp for a log line, e.g. ``[2026-10-21 14:03:07]``."""
+    return datetime.now().strftime("[%Y-%m-%d %H:%M:%S]")
+
+
 def _write_provenance(
     run_dir: Path,
     tool_versions: Mapping[str, Mapping[str, Any]] | None,
     manifest: ModelManifest,
     runspec_path: Path,
+    model: Mapping[str, Any] | None = None,
 ) -> None:
     """Write ``provenance.json`` recording everything that produced this run.
 
@@ -249,7 +447,8 @@ def _write_provenance(
     (surfaced from the just-written ``runspec.json``) -- so a single run folder fully pins the code,
     the model definition and the data it used. If the model wrote a ``provenance`` block into
     ``result.json`` (e.g. a model binary's version + its adapter's), it is folded in under
-    ``model`` so one file holds every component. Best-effort: never fails the run.
+    ``model`` so one file holds every component; ``model`` gives that block directly (the
+    adapter path has it in memory), sparing a re-read. Best-effort: never fails the run.
     """
     record: dict[str, Any] = {
         "schema": "1.1",
@@ -262,15 +461,16 @@ def _write_provenance(
         },
         "inputs": _input_digests_from_runspec(runspec_path),
     }
-    result_file = run_dir / RESULT_FILENAME
-    if result_file.exists():
-        try:
-            raw = json.loads(result_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            raw = {}
-        model = raw.get("provenance") if isinstance(raw, dict) else None
-        if isinstance(model, dict):
-            record["model"] = model
+    if model is None:
+        result_file = run_dir / RESULT_FILENAME
+        if result_file.exists():
+            try:
+                raw = json.loads(result_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                raw = {}
+            model = raw.get("provenance") if isinstance(raw, dict) else None
+    if isinstance(model, Mapping):
+        record["model"] = dict(model)
     with contextlib.suppress(OSError):
         (run_dir / PROVENANCE_FILENAME).write_text(json.dumps(record, indent=2), encoding="utf-8")
 
@@ -303,7 +503,7 @@ def _input_digests_from_runspec(runspec_path: Path) -> dict[str, Any]:
     return digests if isinstance(digests, dict) else {}
 
 
-def _spawn_and_stream(
+def _spawn_and_collect(
     argv: list[str],
     *,
     cwd: Path,
@@ -313,25 +513,64 @@ def _spawn_and_stream(
     cancel_check: Callable[[], bool] | None = None,
     cancel_file: Path | None = None,
 ) -> tuple[list[str], bool, bool, int]:
-    """Spawn the process, forward progress, and collect non-progress stdout as log lines.
+    """Run an ``[invocation]`` model: forward its progress lines, collect the rest as log lines.
 
-    stderr is merged into stdout so a single pipe cannot deadlock. Returns the collected log
-    lines, whether the run timed out, whether it was cancelled, and the process exit code.
-
-    On cancel the watcher first creates ``cancel_file`` (the cooperative stop sentinel) and gives
-    the model a short grace period to stop cleanly on its own; if it does not, the whole process
-    tree is hard-killed. The timeout path hard-kills immediately. Killing the process closes its
-    stdout, which ends the streaming loop below, so a model that emits no output (or is
-    mid-compute) is still interrupted promptly.
+    Returns the collected log lines, whether the run timed out, whether it was cancelled, and the
+    process exit code. See :func:`_stream_process` for timeout and cancellation.
     """
     log_lines: list[str] = []
+
+    def on_line(line: str) -> None:
+        event = parse_progress_line(line)
+        if event is not None:
+            if on_progress is not None:
+                on_progress(event)
+        elif line:
+            log_lines.append(line)
+
+    timed_out, cancelled, exit_code = _stream_process(
+        argv,
+        cwd=cwd,
+        env=env,
+        timeout_s=timeout_s,
+        on_line=on_line,
+        cancel_check=cancel_check,
+        cancel_file=cancel_file,
+    )
+    return log_lines, timed_out, cancelled, exit_code
+
+
+def _stream_process(
+    argv: list[str] | tuple[str, ...],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None,
+    timeout_s: float | None,
+    on_line: Callable[[str], None],
+    cancel_check: Callable[[], bool] | None = None,
+    cancel_file: Path | None = None,
+) -> tuple[bool, bool, int]:
+    """Spawn the process and pass each line of its output (without the newline) to ``on_line``.
+
+    stderr is merged into stdout so a single pipe cannot deadlock; the output is decoded as
+    UTF-8, with undecodable bytes replaced. Returns whether the run timed out, whether it was
+    cancelled, and the process exit code. :raises OSError: if the process cannot be started.
+
+    With a ``cancel_file`` (the cooperative stop sentinel), a cancel first creates it and gives
+    the model a short grace period to stop cleanly on its own; if it does not, or without a
+    sentinel, the whole process tree is killed. The timeout path kills immediately. Killing the
+    process closes its stdout, which ends the streaming loop below, so a model that emits no
+    output (or is mid-compute) is still interrupted promptly.
+    """
     timed_out = False
     cancelled = False
     with subprocess.Popen(
-        argv,
+        list(argv),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         cwd=str(cwd),
         env=env,
         **_spawn_kwargs(),
@@ -348,9 +587,9 @@ def _spawn_and_stream(
             timer.start()
 
         # A cancel watcher polls ``cancel_check`` off-thread. On a stop it raises the cooperative
-        # sentinel, waits a grace period for the model to exit on its own (so it can write a final
-        # log note), then hard-kills the tree. ``watch_stop`` retires it the instant the process
-        # ends -- including the moment it exits cleanly during that grace wait.
+        # sentinel (if any) and waits a grace period for the model to exit on its own (so it can
+        # write a final log note), then hard-kills the tree. ``watch_stop`` retires it the
+        # instant the process ends -- including the moment it exits cleanly during that wait.
         watcher: threading.Thread | None = None
         watch_stop = threading.Event()
         if cancel_check is not None:
@@ -363,10 +602,10 @@ def _spawn_and_stream(
                         if cancel_file is not None:
                             with contextlib.suppress(OSError):
                                 cancel_file.write_text("1", encoding="utf-8")
-                        deadline = time.monotonic() + _CANCEL_GRACE_S
-                        while proc.poll() is None and time.monotonic() < deadline:
-                            if watch_stop.wait(0.1):
-                                break  # exited on its own -> no hard kill needed
+                            deadline = time.monotonic() + _CANCEL_GRACE_S
+                            while proc.poll() is None and time.monotonic() < deadline:
+                                if watch_stop.wait(0.1):
+                                    break  # exited on its own -> no hard kill needed
                         if proc.poll() is None:
                             _terminate_tree(proc)
                         return
@@ -377,14 +616,7 @@ def _spawn_and_stream(
         try:
             assert proc.stdout is not None  # PIPE guarantees a stream
             for line in proc.stdout:
-                event = parse_progress_line(line)
-                if event is not None:
-                    if on_progress is not None:
-                        on_progress(event)
-                else:
-                    text = line.rstrip("\n")
-                    if text:
-                        log_lines.append(text)
+                on_line(line.rstrip("\r\n"))
             exit_code = proc.wait()
         finally:
             if timer is not None:
@@ -393,4 +625,4 @@ def _spawn_and_stream(
             if watcher is not None:
                 watcher.join(timeout=1.0)
 
-    return log_lines, timed_out, cancelled, exit_code
+    return timed_out, cancelled, exit_code
