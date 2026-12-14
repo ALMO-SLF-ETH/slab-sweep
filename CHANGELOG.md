@@ -6,6 +6,12 @@ All notable changes to slab-sweep are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The engine's own provenance (version and git state, written into every run's
+  `provenance.json`) is looked up once per process instead of once per run. The lookup starts up
+  to three `git` processes, which cost ~0.3 s per run (about 1 s with 20 runs in parallel).
+
 ## [0.1.0] - 2026-11-26
 
 The first public release.
