@@ -2,12 +2,13 @@
 
 **Audience:** authors of simulation models (Slab-Pro and future models) that plug into the
 slab-sweep engine and its QGIS front-end, slab-qgis.
-**Status:** manifest schema **1.2** — enforced by
+**Status:** manifest schema **1.3** — enforced by
 [`slab_sweep.contracts.manifest`](../src/slab_sweep/contracts/manifest.py). 1.1 added the
-optional presentation vocabulary (`label`, `[[groups]]`, `visible_when`); 1.2 adds the
+optional presentation vocabulary (`label`, `[[groups]]`, `visible_when`); 1.2 added the
 manifest placeholders `{model_dir}` and `{exe}`, `[invocation].pythonpath`, and a `default` for
-runtime settings.
-Manifests that declare `schema = "1.0"` or `"1.1"` remain valid because every new field is
+runtime settings; 1.3 adds [`[adapter]`](#3b-adapter--a-python-adapter-the-engine-calls-in-process),
+an in-process Python adapter as the alternative to `[invocation]`.
+Manifests that declare `schema = "1.0"` to `"1.2"` remain valid because every new field is
 optional.
 
 A **manifest** is a single TOML file (conventionally `model.toml`) that a model publishes to
@@ -32,8 +33,8 @@ version = "0.1.0"
 schema = "1.0"
 description = "Depth-averaged mass-movement runout model."
 
-[invocation]                # how the engine spawns your model (required)
-command = ["python", "-m", "slab_pro_interface", "run"]
+[invocation]                # how the engine spawns your model (this or [adapter])
+command = ["python", "-m", "my_model", "run"]
 args_template = ["--runspec", "{runspec}"]
 timeout_s = 3600
 
@@ -81,7 +82,11 @@ Tables use the dotted-key form `[inputs.<name>]`, `[params.<name>]`, `[outputs.<
 
 ---
 
-## 3. `[invocation]` — how the engine runs your model (required)
+## 3. `[invocation]` — how the engine runs your model
+
+A manifest has **exactly one** of `[invocation]` (a command, in any language) and
+[`[adapter]`](#3b-adapter--a-python-adapter-the-engine-calls-in-process) (a Python adapter around
+a binary, for less overhead per run).
 
 The engine spawns your model as a **subprocess**. `command` is the base argv;
 `args_template` is appended to it. Both may contain `{placeholder}` tokens that the engine
@@ -108,6 +113,57 @@ substitutes with concrete values at launch.
 (parameters, input paths, output directory, seed) from that file. This keeps your invocation
 stable no matter how many inputs or parameters you add later. An unresolved placeholder (a
 token with no known substitution) is a launch error.
+
+---
+
+## 3b. `[adapter]` — a Python adapter the engine calls in-process *(schema 1.3)*
+
+For a model that is a compiled binary with a Python adapter around it (preparing the binary's
+configuration, reading its outputs), `[invocation]` costs a Python process start per run on top
+of the binary's: with many short runs in parallel that is a large share of the time (Slab-Pro:
+about 0.5–1 s per run). With `[adapter]` the engine loads the adapter **once** and calls it as
+functions in its own process; per run only the binary is started.
+
+```toml
+[adapter]
+package = "{model_dir}/slab_pro_interface"   # the adapter's Python package folder
+module = "adapter"                            # the submodule with the adapter functions
+api = 1                                       # the adapter interface it implements
+timeout_s = 3600
+```
+
+| Field | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `package` | string | **yes** | — | Folder of the adapter's Python package (with `__init__.py`); may use `{model_dir}` and `{exe}`. |
+| `api` | integer | **yes** | — | Version of the adapter interface; must be the one the engine calls (currently `1`). |
+| `module` | string | no | `""` | Dotted submodule holding the functions; empty for the package itself. |
+| `timeout_s` | number | no | none | Positive. Per-run wall-clock limit; the engine kills a run that exceeds it. |
+
+The module provides `API_VERSION` and three functions, specified in
+[`slab_sweep.contracts.adapter`](../src/slab_sweep/contracts/adapter.py):
+
+| Function | Called | Returns |
+|---|---|---|
+| `prepare(runspec, run_dir, env)` | before the run | `{"argv": [...], "env": {...}, "log": "…"}`: the binary's command line, its environment and the log's file name. Raise `ValueError("…")` for a problem the user can fix. |
+| `progress(line)` | for each line the binary prints | the progress in `[0, 1]`, or `None` |
+| `finish(runspec, run_dir, exit_code, log_path, stopped)` | after the binary exited | the `result.json` content; extra keys (e.g. `provenance`, `warnings`) are kept |
+
+The engine writes `runspec.json`, starts the binary in the run folder, writes its output with a
+date-time stamp per line to the log, enforces the timeout, kills the binary on a cancel (and
+notes it in the log), and writes `result.json` and `provenance.json`. Every failure — the adapter
+cannot be loaded, `prepare` rejects the run or raises, the binary cannot start or fails,
+`finish` raises or returns an invalid result — becomes a failed result with a message; nothing
+the adapter raises escapes into the host (e.g. QGIS).
+
+Rules for the adapter, as it runs inside the host's process and in several threads at once:
+
+- **No process-wide state:** read settings from the `env` argument, not `os.environ`; do not
+  change `os.environ`, the working directory or `sys.path`.
+- **Relative imports** within the package (`from .simconfig import …`): the engine loads it
+  under a module name of its own, derived from its folder and code. That lets several versions
+  of one model be loaded side by side, and an adapter whose files change is loaded afresh at
+  its next run.
+- **Standard library only**, as the host's Python (e.g. QGIS's) has nothing else for it.
 
 ---
 
@@ -489,6 +545,10 @@ load_manifest("model.toml")   # raises ManifestError with a field-named message 
 
 ## 10. Runtime contract (what your executable must do)
 
+This section is the contract of an `[invocation]` model. With an `[adapter]`, the engine and
+the adapter functions (section 3b) do all of this, and the binary only needs to run from the
+command line `prepare` returns.
+
 The manifest declares what your model *accepts*; at run time your executable must honour the
 **process contract** ([`slab_sweep.contracts.process`](../src/slab_sweep/contracts/process.py),
 [`runspec`](../src/slab_sweep/contracts/runspec.py),
@@ -557,10 +617,14 @@ A model written in another language conforms the same way: read the run-spec JSO
 `schema` is the version of the **manifest format**, independent of your model's `version`.
 The engine accepts any manifest whose `schema` **major** matches the version it supports
 (currently `1`). Additive, backward-compatible changes bump the minor; breaking changes bump
-the major and are rejected by older engines. The current format is **1.2** (1.1 added the
+the major and are rejected by older engines. The current format is **1.3** (1.1 added the
 optional `label`, `[[groups]]`/`group`, and `visible_when` presentation vocabulary; 1.2 added
-the `{model_dir}`/`{exe}` placeholders, `[invocation].pythonpath` and runtime `default`). Because those fields are
-optional, a manifest may safely declare an older minor; declare the minor you rely on. An
-engine that only knows 1.1 still loads a 1.2 manifest but cannot resolve `{model_dir}` or
-`{exe}` and reports the run as a launch error, so a model package that uses them needs an
-engine that supports schema 1.2.
+the `{model_dir}`/`{exe}` placeholders, `[invocation].pythonpath` and runtime `default`; 1.3
+added `[adapter]`). Because those fields are optional, a manifest may safely declare an older
+minor; declare the minor you rely on. An engine that only knows 1.1 still loads a 1.2 manifest
+but cannot resolve `{model_dir}` or `{exe}` and reports the run as a launch error; an engine
+older than 1.3 rejects a manifest with `[adapter]` (it has no `[invocation]`). So a model
+package needs an engine that supports the minor it declares.
+
+The adapter interface has its own version, `[adapter].api` (currently `1`): an engine calls
+only adapters of the version it knows, and reports any other as an error when loading.

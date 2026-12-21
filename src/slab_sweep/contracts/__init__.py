@@ -8,6 +8,7 @@ These modules define the *shape* of the data that flows between components:
 - :mod:`slab_sweep.contracts.runspec` -- ``runspec.json``: one resolved job into a model.
 - :mod:`slab_sweep.contracts.result` -- ``result.json``: the outcome a model writes back.
 - :mod:`slab_sweep.contracts.process` -- the spawn / progress / exit protocol between them.
+- :mod:`slab_sweep.contracts.adapter` -- the functions of an in-process Python adapter.
 
 They are intentionally dependency-light (standard library only) so that clients such
 as the QGIS plugin can import them inside constrained interpreters.
@@ -15,6 +16,7 @@ as the QGIS plugin can import them inside constrained interpreters.
 
 from __future__ import annotations
 
+from slab_sweep.contracts.adapter import ADAPTER_API_VERSION, AdapterError, Launch
 from slab_sweep.contracts.distributions import (
     Constant,
     Distribution,
@@ -25,6 +27,7 @@ from slab_sweep.contracts.distributions import (
 from slab_sweep.contracts.errors import ContractError, ManifestError
 from slab_sweep.contracts.manifest import (
     MANIFEST_SCHEMA_VERSION,
+    AdapterSpec,
     GroupSpec,
     InputKind,
     InputSpec,
@@ -73,6 +76,7 @@ from slab_sweep.contracts.selection import (
 from slab_sweep.contracts.sweep import SweepConfig, SweepError, build_sweep
 
 __all__ = [
+    "ADAPTER_API_VERSION",
     "CANCEL_ENV",
     "CANCEL_FILENAME",
     "MANIFEST_SCHEMA_VERSION",
@@ -80,6 +84,8 @@ __all__ = [
     "RESULT_SCHEMA_VERSION",
     "RUNSPEC_FILENAME",
     "RUNSPEC_SCHEMA_VERSION",
+    "AdapterError",
+    "AdapterSpec",
     "Constant",
     "ContractError",
     "Distribution",
@@ -90,6 +96,7 @@ __all__ = [
     "InputSpec",
     "Invocation",
     "LatinHypercubeSelection",
+    "Launch",
     "ManifestError",
     "ModelManifest",
     "MonteCarloSelection",

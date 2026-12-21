@@ -9,7 +9,10 @@ just a matter of pointing at a different manifest.
 A manifest declares four things:
 
 * **identity**   -- ``[model]``: name, version, and the manifest-schema version.
-* **invocation** -- ``[invocation]``: how the engine spawns the model process.
+* **execution**  -- how the engine runs the model, one of:
+                    ``[invocation]``: a command the engine spawns per run (any language), or
+                    ``[adapter]``: a Python adapter the engine loads once and calls in-process,
+                    so per run only the model's own binary is started (schema 1.3).
 * **inputs**     -- ``[inputs.*]``: the spatial data the model consumes (rasters, vectors).
 * **params**     -- ``[params.*]``: the scalar knobs, with type, unit, bounds and default.
                     Numeric params may be *swept* (a distribution assigned at study time).
@@ -50,11 +53,12 @@ from slab_sweep.contracts.errors import ManifestError
 #: is rejected because the meaning of fields may have changed. 1.1 added the optional
 #: presentation vocabulary (``label``, ``[[groups]]`` + param ``group``, ``visible_when``);
 #: 1.0 manifests remain valid since the new fields are optional. 1.2 added the manifest
-#: placeholders (``{model_dir}``, ``{exe}``) and ``[runtime.*].default``.
-MANIFEST_SCHEMA_VERSION = "1.2"
+#: placeholders (``{model_dir}``, ``{exe}``) and ``[runtime.*].default``. 1.3 added ``[adapter]``,
+#: an in-process Python adapter as the alternative to ``[invocation]``.
+MANIFEST_SCHEMA_VERSION = "1.3"
 
-#: Placeholders resolved from the manifest itself and the host, usable both in
-#: ``[invocation]`` and in a ``[runtime.*]`` ``default``: ``{model_dir}`` is the folder holding
+#: Placeholders resolved from the manifest itself and the host, usable in ``[invocation]``,
+#: ``[adapter].package`` and a ``[runtime.*]`` ``default``: ``{model_dir}`` is the folder holding
 #: ``model.toml``; ``{exe}`` is the platform's executable suffix (``.exe`` on Windows, else empty).
 MANIFEST_PLACEHOLDERS = ("model_dir", "exe")
 
@@ -252,13 +256,40 @@ class Invocation:
 
 
 @dataclass(frozen=True)
+class AdapterSpec:
+    """A Python adapter the engine loads once and calls in-process for every run (schema 1.3).
+
+    The adapter turns a run spec into the model binary's command line, reads progress from the
+    binary's output and turns its outputs into the result; the engine starts the binary itself.
+    So per run only the binary is started, not a Python process as well. The functions the
+    module must provide are specified in :mod:`slab_sweep.contracts.adapter`.
+    """
+
+    #: Folder of the adapter's Python package, e.g. ``"{model_dir}/slab_pro_interface"``. May
+    #: contain only the :data:`MANIFEST_PLACEHOLDERS`. The package is loaded from this folder
+    #: under a name of its own, so several versions of one model can be loaded side by side.
+    package: str
+    #: Version of the adapter interface the package implements (see ``ADAPTER_API_VERSION``).
+    api: int
+    #: The submodule holding the adapter functions, e.g. ``"adapter"``; empty for the package
+    #: itself.
+    module: str = ""
+    timeout_s: float | None = None
+
+
+@dataclass(frozen=True)
 class ModelManifest:
-    """A parsed, validated ``model.toml``."""
+    """A parsed, validated ``model.toml``.
+
+    Exactly one of ``invocation`` (a command spawned per run) and ``adapter`` (an in-process
+    Python adapter) is set.
+    """
 
     name: str
     version: str
     schema: str
-    invocation: Invocation
+    invocation: Invocation | None = None
+    adapter: AdapterSpec | None = None
     description: str = ""
     inputs: dict[str, InputSpec] = field(default_factory=dict)
     params: dict[str, ParamSpec] = field(default_factory=dict)
@@ -285,23 +316,44 @@ class ModelManifest:
             values["model_dir"] = self.model_dir.as_posix()
         return values
 
+    @property
+    def timeout_s(self) -> float | None:
+        """The per-run time limit of ``[invocation]`` or ``[adapter]`` (``None``: no limit)."""
+        spec = self.adapter if self.adapter is not None else self.invocation
+        return spec.timeout_s if spec is not None else None
+
     def resolved_pythonpath(self) -> list[str]:
         """``[invocation].pythonpath`` with placeholders resolved, as native paths.
 
         :raises ManifestError: if an entry needs ``{model_dir}`` and the manifest has no source.
         """
+        if self.invocation is None:
+            return []
+        return [
+            self._resolve_path(entry, "invocation.pythonpath")
+            for entry in self.invocation.pythonpath
+        ]
+
+    def adapter_package_dir(self) -> Path:
+        """``[adapter].package`` with placeholders resolved, as an absolute path.
+
+        :raises ManifestError: if the manifest has no ``[adapter]``, or the path needs
+            ``{model_dir}`` and the manifest has no source file.
+        """
+        if self.adapter is None:
+            raise ManifestError(f"model {self.name!r} has no [adapter]")
+        return Path(self._resolve_path(self.adapter.package, "adapter.package")).resolve()
+
+    def _resolve_path(self, entry: str, where: str) -> str:
         values = self.placeholder_values()
-        paths: list[str] = []
-        for entry in self.invocation.pythonpath:
-            try:
-                resolved = _PLACEHOLDER.sub(lambda m: values[m.group(1)], entry)
-            except KeyError as exc:
-                raise ManifestError(
-                    f"invocation.pythonpath entry {entry!r} needs {{{exc.args[0]}}}, which is "
-                    "only known for a manifest loaded from a file"
-                ) from exc
-            paths.append(str(Path(resolved)))
-        return paths
+        try:
+            resolved = _PLACEHOLDER.sub(lambda m: values[m.group(1)], entry)
+        except KeyError as exc:
+            raise ManifestError(
+                f"{where} entry {entry!r} needs {{{exc.args[0]}}}, which is only known for a "
+                "manifest loaded from a file"
+            ) from exc
+        return str(Path(resolved))
 
     def runtime_defaults(self) -> dict[str, str]:
         """Resolved ``default`` of every runtime setting that declares one.
@@ -408,7 +460,15 @@ def parse_manifest(data: dict[str, Any]) -> ModelManifest:
     _check_schema_version(schema)
     description = str(model.get("description", ""))
 
-    invocation = _parse_invocation(_require_table(data, "invocation"))
+    if ("invocation" in data) == ("adapter" in data):
+        raise ManifestError(
+            "a manifest needs exactly one of [invocation] (a command the engine spawns) and "
+            "[adapter] (a Python adapter the engine calls)"
+        )
+    invocation = (
+        _parse_invocation(_require_table(data, "invocation")) if "invocation" in data else None
+    )
+    adapter = _parse_adapter(_require_table(data, "adapter")) if "adapter" in data else None
     inputs = {
         n: _parse_input(n, _as_table(v, f"inputs.{n}")) for n, v in data.get("inputs", {}).items()
     }
@@ -431,6 +491,7 @@ def parse_manifest(data: dict[str, Any]) -> ModelManifest:
         version=version,
         schema=schema,
         invocation=invocation,
+        adapter=adapter,
         description=description,
         inputs=inputs,
         params=params,
@@ -508,6 +569,30 @@ def _parse_invocation(t: dict[str, Any]) -> Invocation:
         args_template=args_template,
         timeout_s=float(timeout) if timeout is not None else None,
         pythonpath=pythonpath,
+    )
+
+
+def _parse_adapter(t: dict[str, Any]) -> AdapterSpec:
+    package = _require_str(t, "adapter.package")
+    _check_manifest_placeholders(package, "adapter.package")
+    api = t.get("api")
+    if isinstance(api, bool) or not isinstance(api, int) or api < 1:
+        raise ManifestError("adapter.api must be a positive integer")
+    module = t.get("module", "")
+    if not isinstance(module, str) or (
+        module and not all(p.isidentifier() for p in module.split("."))
+    ):
+        raise ManifestError("adapter.module must be a dotted module name, e.g. 'adapter'")
+    timeout = t.get("timeout_s")
+    if timeout is not None and (
+        isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0
+    ):
+        raise ManifestError("adapter.timeout_s must be a positive number")
+    return AdapterSpec(
+        package=package,
+        api=api,
+        module=module,
+        timeout_s=float(timeout) if timeout is not None else None,
     )
 
 
