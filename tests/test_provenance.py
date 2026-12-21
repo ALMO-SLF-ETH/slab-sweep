@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from slab_sweep import provenance
 
@@ -35,3 +38,23 @@ def test_package_provenance_accepts_explicit_version(tmp_path: Path) -> None:
 
 def test_engine_provenance_names_itself() -> None:
     assert provenance.engine_provenance()["name"] == "slab-sweep"
+
+
+def test_engine_provenance_is_looked_up_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Written into every run's provenance.json: the git lookups must not repeat per run.
+    calls: list[str] = []
+
+    def fake(name: str, source_dir: Path, *, version: str | None = None) -> dict[str, Any]:
+        calls.append(name)
+        return {"name": name, "version": "9.9.9", "commit": "abc", "dirty": False, "date": None}
+
+    provenance._engine_provenance_cached.cache_clear()
+    monkeypatch.setattr(provenance, "package_provenance", fake)
+    try:
+        first = provenance.engine_provenance()
+        first["name"] = "changed by a caller"
+        second = provenance.engine_provenance()
+    finally:
+        provenance._engine_provenance_cached.cache_clear()
+    assert calls == ["slab-sweep"]
+    assert second["name"] == "slab-sweep"  # each caller gets its own copy

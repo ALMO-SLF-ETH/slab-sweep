@@ -135,7 +135,19 @@ def package_provenance(
 
 
 def engine_provenance() -> dict[str, Any]:
-    """Provenance of this engine (``slab-sweep``)."""
+    """Provenance of this engine (``slab-sweep``).
+
+    Looked up once per process and then reused: it is written into every run's
+    ``provenance.json``, and the git lookups behind it start up to three ``git`` processes, which
+    cost ~0.3 s per run (about 1 s with 20 runs in parallel). The engine's code does not change
+    while a process runs (reloading this module starts afresh). A copy is returned, so callers may
+    modify it.
+    """
+    return dict(_engine_provenance_cached())
+
+
+@functools.cache
+def _engine_provenance_cached() -> dict[str, Any]:
     import slab_sweep
 
     return package_provenance("slab-sweep", Path(slab_sweep.__file__).resolve().parent)

@@ -6,6 +6,34 @@ All notable changes to slab-sweep are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
+Contract change: manifest schema 1.3 adds `[adapter]`. Manifests of schema 1.0–1.2 work
+unchanged; slab-sweep 0.1.0 cannot run a model that declares `[adapter]`, so such a model needs
+this engine.
+
+### Added
+
+- Manifest schema 1.3: `[adapter]`, an in-process Python adapter as the alternative to
+  `[invocation]`. The engine loads the model's adapter package once and calls its `prepare`,
+  `progress` and `finish` functions (adapter interface 1, `slab_sweep.contracts.adapter`); per
+  run it starts only the model's binary, writes the binary's output to a timestamped log,
+  enforces the timeout and Stop, and writes `result.json` and `provenance.json`. This removes the
+  Python process start per run: 1000 Slab-Pro runs on 20 cores took 74 s instead of 181 s
+  (68 s calling the binary directly, measured alongside). Every adapter or binary failure becomes
+  a failed result with a message; nothing the adapter raises reaches the host.
+- Each adapter package is loaded under a module name of its own, so several installed versions
+  of one model run side by side in one process, and an adapter whose files change is loaded
+  afresh. `load_adapter` loads one (and reports a broken or mismatched one) ahead of a run.
+
+### Changed
+
+- The engine's own provenance (version and git state, written into every run's
+  `provenance.json`) is looked up once per process instead of once per run. The lookup starts up
+  to three `git` processes, which cost ~0.3 s per run (about 1 s with 20 runs in parallel).
+- A model's output is decoded as UTF-8 (undecodable bytes replaced) instead of the system code
+  page, so a non-ASCII line can no longer end a run with a decoding error.
+
 ## [0.1.0] - 2026-11-26
 
 The first public release.

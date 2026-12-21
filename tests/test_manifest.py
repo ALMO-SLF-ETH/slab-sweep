@@ -447,3 +447,76 @@ def test_invocation_pythonpath_is_parsed_and_validated(valid_data: dict[str, Any
     valid_data["invocation"]["pythonpath"] = ["{runspec}"]
     with pytest.raises(ManifestError, match="unknown placeholder"):
         parse_manifest(valid_data)
+
+
+# --- [adapter] (schema 1.3) -------------------------------------------------------------
+def _with_adapter(data: dict[str, Any], **adapter: Any) -> dict[str, Any]:
+    data = copy.deepcopy(data)
+    del data["invocation"]
+    data["adapter"] = {"package": "{model_dir}/slab_pro_interface", "api": 1, **adapter}
+    return data
+
+
+def test_adapter_is_parsed(valid_data: dict[str, Any]) -> None:
+    m = parse_manifest(_with_adapter(valid_data, module="adapter", timeout_s=60))
+    assert m.invocation is None
+    assert m.adapter is not None
+    assert (m.adapter.package, m.adapter.api, m.adapter.module) == (
+        "{model_dir}/slab_pro_interface",
+        1,
+        "adapter",
+    )
+    assert m.timeout_s == 60.0
+    with pytest.raises(ManifestError, match="only known for a manifest loaded"):
+        m.adapter_package_dir()
+
+
+def test_adapter_package_resolves_against_the_manifest_folder(
+    tmp_path: Path, valid_data: dict[str, Any]
+) -> None:
+    (tmp_path / "model.toml").write_text(
+        '[model]\nname = "toy"\nversion = "1.0"\nschema = "1.3"\n\n'
+        '[adapter]\npackage = "{model_dir}/toy_adapter"\napi = 1\n',
+        encoding="utf-8",
+    )
+    m = load_manifest(tmp_path / "model.toml")
+    assert m.adapter_package_dir() == (tmp_path / "toy_adapter").resolve()
+    assert m.timeout_s is None
+    assert m.resolved_pythonpath() == []
+
+
+def test_invocation_and_adapter_are_exclusive(valid_data: dict[str, Any]) -> None:
+    both = _with_adapter(valid_data)
+    both["invocation"] = valid_data["invocation"]
+    with pytest.raises(ManifestError, match="exactly one of"):
+        parse_manifest(both)
+    neither = copy.deepcopy(valid_data)
+    del neither["invocation"]
+    with pytest.raises(ManifestError, match="exactly one of"):
+        parse_manifest(neither)
+
+
+@pytest.mark.parametrize(
+    ("adapter", "match"),
+    [
+        ({"api": 0}, "adapter.api must be a positive integer"),
+        ({"api": True}, "adapter.api must be a positive integer"),
+        ({"api": "1"}, "adapter.api must be a positive integer"),
+        ({"package": ""}, "adapter.package is required"),
+        ({"package": "{runspec}/x"}, "unknown placeholder"),
+        ({"module": "not a module"}, "adapter.module must be a dotted module name"),
+        ({"timeout_s": -1}, "adapter.timeout_s must be a positive number"),
+    ],
+)
+def test_adapter_is_validated(
+    valid_data: dict[str, Any], adapter: dict[str, Any], match: str
+) -> None:
+    with pytest.raises(ManifestError, match=match):
+        parse_manifest(_with_adapter(valid_data, **adapter))
+
+
+def test_invocation_manifest_has_no_adapter_package(valid_data: dict[str, Any]) -> None:
+    m = parse_manifest(valid_data)
+    assert m.adapter is None
+    with pytest.raises(ManifestError, match="has no \\[adapter\\]"):
+        m.adapter_package_dir()

@@ -24,7 +24,7 @@ QGIS users do not need to install slab-sweep: the [slab-qgis](https://github.com
 plugin bundles it. For scripts, notebooks or another client (Python 3.11 or newer):
 
 ```bash
-pip install "slab-sweep @ git+https://github.com/ALMO-SLF-ETH/slab-sweep@v0.1.0"
+pip install "slab-sweep @ git+https://github.com/ALMO-SLF-ETH/slab-sweep@v0.2.0"
 ```
 
 Each [release](https://github.com/ALMO-SLF-ETH/slab-sweep/releases) also carries the wheel.
@@ -89,7 +89,8 @@ QGIS's.) `run_sweep` runs the many samples of a study in parallel; see below.
 
 **Provenance** (`slab_sweep.provenance` + `run_one`): each run's `provenance.json` records the
 code, model definition and data that produced it — version + git commit/dirty/date for the engine,
-the model's Python adapter and (via the model's own report, e.g. Slab-Pro's `--version`) its binary;
+the model's Python adapter and (via the model's own report, e.g. the version line Slab-Pro prints)
+its binary;
 any client tool (the QGIS plugin) passed as `tool_versions`; the **manifest** (name/version +
 SHA-256 of the `model.toml`); and the **input content digests** (SHA-256 + size, surfaced from the
 run-spec). `git_info` / `package_provenance` are best-effort and stdlib-only.
@@ -97,7 +98,9 @@ run-spec). `git_info` / `package_provenance` are best-effort and stdlib-only.
 ### For model authors
 
 See **[docs/manifest-spec.md](docs/manifest-spec.md)** — the authoritative specification for
-writing a `model.toml`, plus the runtime contract your executable must honour.
+writing a `model.toml`, plus the runtime contract your executable must honour. A model that is
+a binary with a Python adapter declares an `[adapter]` instead of an `[invocation]`: the engine
+then calls the adapter in its own process and starts only the binary per run.
 
 ## Development
 

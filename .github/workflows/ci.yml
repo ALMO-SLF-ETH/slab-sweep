@@ -83,3 +83,4 @@ jobs:
         with:
           name: slab-sweep-dist
           path: dist/*
+          retention-days: 7 # for download from a recent run; the next run builds them again
