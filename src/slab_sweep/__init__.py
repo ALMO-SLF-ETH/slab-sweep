@@ -6,6 +6,6 @@ QGIS plugin and any other client build upon. See ``tests/test_no_qgis_import.py`
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = ["__version__"]

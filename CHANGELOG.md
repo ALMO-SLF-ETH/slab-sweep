@@ -6,6 +6,12 @@ All notable changes to slab-sweep are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
+Contract change: manifest schema 1.3 adds `[adapter]`. Manifests of schema 1.0–1.2 work
+unchanged; slab-sweep 0.1.0 cannot run a model that declares `[adapter]`, so such a model needs
+this engine.
+
 ### Added
 
 - Manifest schema 1.3: `[adapter]`, an in-process Python adapter as the alternative to
@@ -14,8 +20,8 @@ All notable changes to slab-sweep are documented here. The format follows
   run it starts only the model's binary, writes the binary's output to a timestamped log,
   enforces the timeout and Stop, and writes `result.json` and `provenance.json`. This removes the
   Python process start per run: 1000 Slab-Pro runs on 20 cores took 74 s instead of 181 s
-  (68 s calling the binary directly, measured alongside). Every adapter or binary failure becomes a failed result
-  with a message; nothing the adapter raises reaches the host.
+  (68 s calling the binary directly, measured alongside). Every adapter or binary failure becomes
+  a failed result with a message; nothing the adapter raises reaches the host.
 - Each adapter package is loaded under a module name of its own, so several installed versions
   of one model run side by side in one process, and an adapter whose files change is loaded
   afresh. `load_adapter` loads one (and reports a broken or mismatched one) ahead of a run.

@@ -24,7 +24,7 @@ QGIS users do not need to install slab-sweep: the [slab-qgis](https://github.com
 plugin bundles it. For scripts, notebooks or another client (Python 3.11 or newer):
 
 ```bash
-pip install "slab-sweep @ git+https://github.com/ALMO-SLF-ETH/slab-sweep@v0.1.0"
+pip install "slab-sweep @ git+https://github.com/ALMO-SLF-ETH/slab-sweep@v0.2.0"
 ```
 
 Each [release](https://github.com/ALMO-SLF-ETH/slab-sweep/releases) also carries the wheel.
